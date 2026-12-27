@@ -8,6 +8,30 @@ function el(tag, props = {}, ...kids) {
   node.append(...kids.flat(Infinity).filter((k) => k != null));
   return node;
 }
+// Line icons drawn as SVG.
+const ICONS = {
+  Dashboard: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+  Households: 'M3 11l9-7 9 7M5 10v10h14V10M10 20v-6h4v6',
+  Stock: 'M12 3l8 4v10l-8 4-8-4V7zM4 7l8 4 8-4M12 11v10',
+  Deliveries: 'M3 6h11v10H3zM14 9h4l3 3v4h-7M7 19a1.6 1.6 0 100-.1M17 19a1.6 1.6 0 100-.1',
+  Setup: 'M4 7h10M18 7h2M14 5v4M4 17h2M10 17h10M6 15v4',
+  Check: 'M4 12l5 5L20 6',
+};
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  const path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('class', 'icon'); svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', ICONS[name]); svg.append(path);
+  return svg;
+}
+const SUBTITLES = {
+  Dashboard: 'What is still needed, district by district',
+  Households: 'Register affected families and their needs',
+  Stock: 'Warehouse balances and every movement',
+  Deliveries: 'Assign volunteers and follow progress',
+  Setup: 'Items, warehouses and volunteer accounts',
+};
 function say(text, error) {
   msg.textContent = text; msg.className = error ? 'error' : ''; msg.hidden = false;
   clearTimeout(timer); timer = setTimeout(() => (msg.hidden = true), 6000);
@@ -41,6 +65,7 @@ const table = (heads, rows) => rows.length
   : el('p', {}, 'Nothing here yet.');
 const box = (title, ...kids) => el('section', {}, el('h2', {}, title), ...kids);
 const when = (t) => (t ? new Date(t).toLocaleString() : '');
+const badge = (status) => el('span', { className: `badge ${status}` }, status);
 const itemText = (items) => items.map((i) => `${i.quantity} ${i.unit} ${i.name}`).join(', ');
 const action = (label, fn, className = '') => el('button', { type: 'button', className, onclick: run(fn) }, label);
 
@@ -54,10 +79,11 @@ const views = {
   async Dashboard() {
     const { totals, unmet } = await api('/dashboard');
     return [
-      el('div', { className: 'cards' }, [['Households', totals.households], ['On the way', totals.open], ['Delivered', totals.delivered]]
-        .map(([k, v]) => el('section', {}, el('b', {}, String(v)), k))),
-      box('Unmet needs by district', table(['District', 'Item', 'Needed', 'Delivered', 'On the way', 'Unmet', 'Households waiting'],
-        unmet.map((r) => [r.district, `${r.item} (${r.unit})`, r.needed, r.delivered, r.assigned, el('b', {}, String(r.unmet)), r.households_waiting]))),
+      el('div', { className: 'cards' }, [['Households', totals.households, 'Households'], ['On the way', totals.open, 'Deliveries'], ['Delivered', totals.delivered, 'Check']]
+        .map(([k, v, i]) => el('section', {}, icon(i), el('div', {}, el('b', {}, String(v)), k)))),
+      box('Unmet needs by district', table(['District', 'Item', 'Progress', 'Needed', 'Delivered', 'On the way', 'Unmet', 'Households waiting'],
+        unmet.map((r) => [r.district, `${r.item} (${r.unit})`,
+          el('div', { className: 'progress' }, el('progress', { max: r.needed, value: r.delivered }), `${Math.floor((100 * r.delivered) / r.needed)}%`), r.needed, r.delivered, r.assigned, el('b', {}, String(r.unmet)), r.households_waiting]))),
     ];
   },
   async Households() {
@@ -124,7 +150,7 @@ const views = {
         : el('p', {}, 'You need a household with open needs, a warehouse and a volunteer.')),
       box('All deliveries', table(['#', 'Household', 'Items', 'From', 'Volunteer', 'Status', ''],
         list.map((d) => [d.id, `${d.head_name}, ${d.district}-${d.ward}`, itemText(d.items), d.warehouse, d.volunteer,
-          `${d.status} ${when(d.closed_at)}`,
+          el('div', {}, badge(d.status), el('div', {}, when(d.closed_at))),
           d.status === 'assigned' ? action('Cancel', async () => {
             if (!confirm(`Cancel delivery #${d.id} and return the stock?`)) return;
             await api(`/deliveries/${d.id}/cancel`, {}); say('Cancelled; stock returned'); render();
@@ -146,7 +172,7 @@ async function volunteerView() {
   const list = await api('/deliveries');
   const card = (d) => box(`Delivery #${d.id}: ${d.head_name}`,
     el('p', {}, `${d.district}, ward ${d.ward}`, d.phone ? el('span', {}, ' · ', el('a', { href: `tel:${d.phone}` }, d.phone)) : null),
-    el('p', {}, itemText(d.items)), el('p', {}, `Collect from ${d.warehouse}`),
+    el('p', {}, badge(d.status)), el('p', {}, itemText(d.items)), el('p', {}, `Collect from ${d.warehouse}`),
     d.status === 'assigned' ? action('Confirm delivered', async () => {
       if (!confirm(`Confirm that delivery #${d.id} reached ${d.head_name}?`)) return;
       await api(`/deliveries/${d.id}/confirm`, {}); say('Delivery confirmed'); render();
@@ -168,15 +194,20 @@ async function render() {
   const ticket = ++latest;
   const who = document.getElementById('who');
   who.hidden = !user;
-  if (!user) return app.replaceChildren(el('div', { className: 'login' }, loginView()));
+  document.body.className = user ? user.role : 'guest';
+  if (!user) return app.replaceChildren(el('div', { className: 'login' },
+    el('div', { className: 'hero' }, el('h2', {}, 'Right aid. Right family. Right time.'),
+      el('p', {}, 'One live record of needs, stock and deliveries for flood relief teams.'),
+      el('ul', {}, ['No duplicate aid', 'Every movement recorded', 'Works on any phone'].map((t) => el('li', {}, icon('Check'), t)))),
+    loginView()));
   who.querySelector('span').textContent = `${user.name} (${user.role})`;
   try {
     const body = user.role === 'volunteer' ? await volunteerView() : [
       el('nav', {}, Object.keys(views).map((name) => {
-        const b = el('button', { type: 'button', onclick: () => { tab = name; render(); } }, name);
+        const b = el('button', { type: 'button', onclick: () => { tab = name; render(); } }, icon(name), name);
         if (name === tab) b.setAttribute('aria-current', 'page');
         return b;
-      })), await views[tab]()];
+      })), el('div', { className: 'title' }, el('h2', {}, tab), el('p', {}, SUBTITLES[tab])), await views[tab]()];
     if (ticket === latest && user) app.replaceChildren(...body.flat());
   } catch (err) { say(err.message, true); }
 }
