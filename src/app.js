@@ -1,215 +1,279 @@
-const app = document.getElementById('app');
-const msg = document.getElementById('msg');
-let user = null, tab = 'Dashboard', timer;
+const path = require('node:path');
+const express = require('express');
+const { hashPassword, checkPassword, sha, newToken } = require('./auth');
+const { HttpError, fail, text, int, lines, phone } = require('./validate');
 
-// All text goes through textContent / text nodes, so stored data is never run as HTML.
-function el(tag, props = {}, ...kids) {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...kids.flat(Infinity).filter((k) => k != null));
-  return node;
-}
-// Line icons drawn as SVG.
-const ICONS = {
-  Dashboard: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
-  Households: 'M3 11l9-7 9 7M5 10v10h14V10M10 20v-6h4v6',
-  Stock: 'M12 3l8 4v10l-8 4-8-4V7zM4 7l8 4 8-4M12 11v10',
-  Deliveries: 'M3 6h11v10H3zM14 9h4l3 3v4h-7M7 19a1.6 1.6 0 100-.1M17 19a1.6 1.6 0 100-.1',
-  Setup: 'M4 7h10M18 7h2M14 5v4M4 17h2M10 17h10M6 15v4',
-  Check: 'M4 12l5 5L20 6',
-};
-function icon(name) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  const path = document.createElementNS(ns, 'path');
-  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('class', 'icon'); svg.setAttribute('aria-hidden', 'true');
-  path.setAttribute('d', ICONS[name]); svg.append(path);
-  return svg;
-}
-const SUBTITLES = {
-  Dashboard: 'What is still needed, district by district',
-  Households: 'Register affected families and their needs',
-  Stock: 'Warehouse balances and every movement',
-  Deliveries: 'Assign volunteers and follow progress',
-  Setup: 'Items, warehouses and volunteer accounts',
-};
-function say(text, error) {
-  msg.textContent = text; msg.className = error ? 'error' : ''; msg.hidden = false;
-  clearTimeout(timer); timer = setTimeout(() => (msg.hidden = true), 6000);
-}
-async function api(url, body, method = body ? 'POST' : 'GET') {
-  const res = await fetch('/api' + url, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) })
-    .catch(() => { throw new Error('No connection. Check your internet and try again.'); });
-  const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && url !== '/login') { user = null; render(); }
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Request failed'), data);
-  return data;
-}
-const run = (fn) => async (e) => {
-  e?.preventDefault();
-  const button = e?.submitter || e?.currentTarget;
-  if (button) button.disabled = true;
-  try { await fn(e); } catch (err) { say(err.message, true); }
-  if (button) button.disabled = false;
-};
-const field = (label, name, attrs = {}) => el('label', {}, label, el('input', { name, required: true, ...attrs }));
-const select = (label, name, options) => el('label', {}, label,
-  el('select', { name, required: true }, options.map(([value, text]) => el('option', { value }, text))));
-const form = (button, fields, onsubmit) => el('form', { onsubmit: run(async (e) => {
-  const f = e.target;
-  await onsubmit(Object.fromEntries(new FormData(f)), f);
-}) }, fields, el('button', {}, button));
-const table = (heads, rows) => rows.length
-  ? el('div', { className: 'scroll' }, el('table', {},
-      el('thead', {}, el('tr', {}, heads.map((h) => el('th', {}, h)))),
-      el('tbody', {}, rows.map((r) => el('tr', {}, r.map((c) => el('td', {}, c)))))))
-  : el('p', {}, 'Nothing here yet.');
-const box = (title, ...kids) => el('section', {}, el('h2', {}, title), ...kids);
-const when = (t) => (t ? new Date(t).toLocaleString() : '');
-const badge = (status) => el('span', { className: `badge ${status}` }, status);
-const itemText = (items) => items.map((i) => `${i.quantity} ${i.unit} ${i.name}`).join(', ');
-const action = (label, fn, className = '') => el('button', { type: 'button', className, onclick: run(fn) }, label);
+const SESSION_HOURS = 12;
 
-// Quantity boxes, one per item; blank boxes are skipped.
-const qtyFields = (items, max = {}) => items.map((i) =>
-  field(`${i.name} (${i.unit})`, `q${i.id ?? i.item_id}`, { type: 'number', min: 1, required: false, ...(max[i.id ?? i.item_id] ? { value: max[i.id ?? i.item_id] } : {}) }));
-const readQty = (values) => Object.entries(values).filter(([k, v]) => /^q\d+$/.test(k) && v !== '')
-  .map(([k, v]) => ({ itemId: Number(k.slice(1)), quantity: Number(v) }));
-
-const views = {
-  async Dashboard() {
-    const { totals, unmet } = await api('/dashboard');
-    return [
-      el('div', { className: 'cards' }, [['Households', totals.households, 'Households'], ['On the way', totals.open, 'Deliveries'], ['Delivered', totals.delivered, 'Check']]
-        .map(([k, v, i]) => el('section', {}, icon(i), el('div', {}, el('b', {}, String(v)), k)))),
-      box('Unmet needs by district', table(['District', 'Item', 'Progress', 'Needed', 'Delivered', 'On the way', 'Unmet', 'Households waiting'],
-        unmet.map((r) => [r.district, `${r.item} (${r.unit})`,
-          el('div', { className: 'progress' }, el('progress', { max: r.needed, value: r.delivered }), `${Math.floor((100 * r.delivered) / r.needed)}%`), r.needed, r.delivered, r.assigned, el('b', {}, String(r.unmet)), r.households_waiting]))),
-    ];
-  },
-  async Households() {
-    const [{ items }, list] = await Promise.all([api('/lookups'), api('/households')]);
-    const register = form('Register household', [
-      field('Household head', 'headName'), field('Phone (optional)', 'phone', { required: false, type: 'tel' }),
-      field('District', 'district'), field('Ward', 'ward', { type: 'number', min: 1, max: 40 }),
-      field('Family members', 'members', { type: 'number', min: 1 }), qtyFields(items),
-    ], async (v) => {
-      const body = { ...v, needs: readQty(v) };
-      try { await api('/households', body); }
-      catch (err) {
-        if (!err.canConfirm || !confirm(`${err.message}.\n\nRegister anyway as a different family?`)) throw err;
-        await api('/households', { ...body, confirmNotDuplicate: true });
-      }
-      say('Household registered'); render();
+function createApp(db, { secureCookies = false } = {}) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    res.set({
+      'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
     });
-    const editor = el('div');
-    const edit = (h) => {
-      editor.replaceChildren(box(`Edit needs: ${h.head_name}`, form('Save needs',
-        items.map((i) => field(`${i.name} (${i.unit})`, `q${i.id}`,
-          { type: 'number', min: 0, required: false, value: h.needs.find((n) => n.item_id === i.id)?.quantity ?? '' })),
-        async (v) => {
-          await api(`/households/${h.id}/needs`, { version: h.version, needs: readQty(v) }, 'PUT');
-          say('Needs updated'); render();
-        })));
-      editor.scrollIntoView({ behavior: 'smooth' });
-    };
-    return [box('New household', items.length ? register : el('p', {}, 'Add items under Setup first.')), editor,
-      box('Registered households', table(['#', 'Head', 'Place', 'Members', 'Needs (delivered / needed)', ''],
-        list.map((h) => [h.id, h.head_name, `${h.district}, ward ${h.ward}`, h.members,
-          h.needs.map((n) => el('div', {}, `${n.name}: ${n.delivered} / ${n.quantity} ${n.unit}${n.assigned ? ` (${n.assigned} on the way)` : ''}`)),
-          action('Edit needs', async () => edit(h), 'plain')])))];
-  },
-  async Stock() {
-    const [{ items, warehouses }, stock, ledger] = await Promise.all([api('/lookups'), api('/stock'), api('/ledger')]);
-    return [
-      box('Record stock received', form('Add stock', [
-        select('Warehouse', 'warehouseId', warehouses.map((w) => [w.id, w.name])),
-        select('Item', 'itemId', items.map((i) => [i.id, `${i.name} (${i.unit})`])),
-        field('Quantity', 'quantity', { type: 'number', min: 1 }),
-      ], async (v) => { await api('/stock/receipts', v); say('Stock recorded'); render(); })),
-      box('Current stock', table(['Warehouse', 'Item', 'Quantity'], stock.map((s) => [s.warehouse, s.item, `${s.quantity} ${s.unit}`]))),
-      box('Ledger (latest 200)', table(['Time', 'Event', 'Item', 'Quantity', 'Warehouse', 'Delivery', 'By'],
-        ledger.map((l) => [when(l.at), l.kind, l.item, `${l.quantity} ${l.unit}`, l.warehouse, l.delivery_id ? `#${l.delivery_id}` : '', l.by]))),
-    ];
-  },
-  async Deliveries() {
-    const [{ warehouses, volunteers }, households, list] = await Promise.all([api('/lookups'), api('/households'), api('/deliveries')]);
-    const open = households.map((h) => ({ ...h, open: h.needs.filter((n) => n.quantity > n.delivered + n.assigned) })).filter((h) => h.open.length);
-    const quantities = el('div', { style: 'display:contents' });
-    const picker = select('Household', 'householdId', open.map((h) => [h.id, `#${h.id} ${h.head_name} (${h.district})`]));
-    const fill = () => {
-      const h = open.find((x) => String(x.id) === picker.querySelector('select').value);
-      quantities.replaceChildren(...qtyFields(h?.open ?? [], Object.fromEntries((h?.open ?? []).map((n) => [n.item_id, n.quantity - n.delivered - n.assigned]))));
-    };
-    picker.onchange = fill; fill();
-    const ready = open.length && warehouses.length && volunteers.length;
-    return [
-      box('Assign a delivery', ready ? form('Assign', [picker,
-        select('From warehouse', 'warehouseId', warehouses.map((w) => [w.id, w.name])),
-        select('Volunteer', 'volunteerId', volunteers.map((v) => [v.id, v.name])), quantities,
-      ], async (v) => { await api('/deliveries', { ...v, items: readQty(v) }); say('Delivery assigned'); render(); })
-        : el('p', {}, 'You need a household with open needs, a warehouse and a volunteer.')),
-      box('All deliveries', table(['#', 'Household', 'Items', 'From', 'Volunteer', 'Status', ''],
-        list.map((d) => [d.id, `${d.head_name}, ${d.district}-${d.ward}`, itemText(d.items), d.warehouse, d.volunteer,
-          el('div', {}, badge(d.status), el('div', {}, when(d.closed_at))),
-          d.status === 'assigned' ? action('Cancel', async () => {
-            if (!confirm(`Cancel delivery #${d.id} and return the stock?`)) return;
-            await api(`/deliveries/${d.id}/cancel`, {}); say('Cancelled; stock returned'); render();
-          }, 'plain') : null]))),
-    ];
-  },
-  async Setup() {
-    const add = (title, url, fields) => box(title, form('Add', fields, async (v) => { await api(url, v); say('Added'); render(); }));
-    return [
-      add('New relief item', '/items', [field('Name', 'name'), field('Unit', 'unit')]),
-      add('New warehouse', '/warehouses', [field('Name', 'name'), field('District', 'district')]),
-      add('New volunteer account', '/volunteers', [field('Full name', 'name'), field('Username', 'username', { autocomplete: 'off' }),
-        field('Password (8+ characters)', 'password', { type: 'password', minLength: 8, autocomplete: 'new-password' })]),
-    ];
-  },
-};
+    if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+    // Requiring JSON blocks cross-site form posts.
+    if (req.method !== 'GET' && !req.is('application/json')) return res.status(415).json({ error: 'Send JSON' });
+    next();
+  });
+  app.use(express.json({ limit: '50kb' }));
+  app.use(express.static(path.join(__dirname, '..', 'public')));
 
-async function volunteerView() {
-  const list = await api('/deliveries');
-  const card = (d) => box(`Delivery #${d.id}: ${d.head_name}`,
-    el('p', {}, `${d.district}, ward ${d.ward}`, d.phone ? el('span', {}, ' · ', el('a', { href: `tel:${d.phone}` }, d.phone)) : null),
-    el('p', {}, badge(d.status)), el('p', {}, itemText(d.items)), el('p', {}, `Collect from ${d.warehouse}`),
-    d.status === 'assigned' ? action('Confirm delivered', async () => {
-      if (!confirm(`Confirm that delivery #${d.id} reached ${d.head_name}?`)) return;
-      await api(`/deliveries/${d.id}/confirm`, {}); say('Delivery confirmed'); render();
-    }) : el('p', {}, `Delivered ${when(d.closed_at)}`));
-  const todo = list.filter((d) => d.status === 'assigned');
-  return [el('nav', {}, action('Refresh', async () => render(), 'plain')),
-    todo.length ? todo.map(card) : box('To deliver', el('p', {}, 'No deliveries waiting.')),
-    list.filter((d) => d.status === 'delivered').map(card)];
-}
+  const cookie = (req) => /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1];
+  const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: secureCookies, path: '/' };
 
-function loginView() {
-  return box('Log in', form('Log in', [field('Username', 'username', { autocomplete: 'username' }),
-    field('Password', 'password', { type: 'password', autocomplete: 'current-password' })],
-    async (v) => { user = await api('/login', v); msg.hidden = true; render(); }));
-}
+  // ---------- login ----------
+  const failures = new Map(); // username+ip -> {count, until}
+  app.post('/api/login', async (req, res) => {
+    const username = text(req.body?.username, 'Username').toLowerCase();
+    const password = text(req.body?.password, 'Password', 200) && req.body.password;
+    const key = `${username}|${req.ip}`;
+    let f = failures.get(key);
+    if (f && f.until < Date.now()) f = undefined;
+    if (f && f.count >= 5) fail('Too many failed attempts. Try again in 15 minutes.', 429);
+    const [user] = await db.query('SELECT * FROM users WHERE username=$1', [username]);
+    if (!user || !(await checkPassword(password, user.password_hash))) {
+      failures.set(key, { count: (f?.count || 0) + 1, until: Date.now() + 15 * 60_000 });
+      fail('Wrong username or password', 401);
+    }
+    failures.delete(key);
+    const token = newToken();
+    await db.query('DELETE FROM sessions WHERE expires_at < now()');
+    await db.query(`INSERT INTO sessions VALUES ($1,$2, now() + interval '${SESSION_HOURS} hours')`, [sha(token), user.id]);
+    res.cookie('sid', token, { ...cookieOptions, maxAge: SESSION_HOURS * 3_600_000 });
+    res.json({ id: user.id, name: user.full_name, role: user.role });
+  });
 
-let latest = 0;
-async function render() {
-  const ticket = ++latest;
-  const who = document.getElementById('who');
-  who.hidden = !user;
-  document.body.className = user ? user.role : 'guest';
-  if (!user) return app.replaceChildren(el('div', { className: 'login' },
-    el('div', { className: 'hero' }, el('h2', {}, 'Right aid. Right family. Right time.'),
-      el('p', {}, 'One live record of needs, stock and deliveries for flood relief teams.'),
-      el('ul', {}, ['No duplicate aid', 'Every movement recorded', 'Works on any phone'].map((t) => el('li', {}, icon('Check'), t)))),
-    loginView()));
-  who.querySelector('span').textContent = `${user.name} (${user.role})`;
-  try {
-    const body = user.role === 'volunteer' ? await volunteerView() : [
-      el('nav', {}, Object.keys(views).map((name) => {
-        const b = el('button', { type: 'button', onclick: () => { tab = name; render(); } }, icon(name), name);
-        if (name === tab) b.setAttribute('aria-current', 'page');
-        return b;
-      })), el('div', { className: 'title' }, el('h2', {}, tab), el('p', {}, SUBTITLES[tab])), await views[tab]()];
-    if (ticket === latest && user) app.replaceChildren(...body.flat());
-  } catch (err) { say(err.message, true); }
+  app.use('/api', async (req, res, next) => {
+    const token = cookie(req);
+    const [user] = token
+      ? await db.query(`SELECT u.id, u.full_name AS name, u.role FROM sessions s JOIN users u ON u.id=s.user_id
+                        WHERE s.token_hash=$1 AND s.expires_at > now()`, [sha(token)])
+      : [];
+    if (!user) return res.status(401).json({ error: 'Please log in' });
+    req.user = user;
+    next();
+  });
+  app.get('/api/me', (req, res) => res.json(req.user));
+  app.post('/api/logout', async (req, res) => {
+    await db.query('DELETE FROM sessions WHERE token_hash=$1', [sha(cookie(req))]);
+    res.clearCookie('sid', cookieOptions).json({ ok: true });
+  });
+
+  const coordinator = (req, res, next) =>
+    req.user.role === 'coordinator' ? next() : res.status(403).json({ error: 'Coordinators only' });
+
+  // ---------- reference data ----------
+  app.get('/api/lookups', coordinator, async (req, res) => {
+    res.json({
+      items: await db.query('SELECT * FROM items ORDER BY name'),
+      warehouses: await db.query('SELECT * FROM warehouses ORDER BY name'),
+      volunteers: await db.query(`SELECT id, full_name AS name FROM users WHERE role='volunteer' ORDER BY full_name`),
+    });
+  });
+  app.post('/api/items', coordinator, async (req, res) => {
+    const [row] = await db.query('INSERT INTO items (name, unit) VALUES ($1,$2) RETURNING *',
+      [text(req.body.name, 'Item name'), text(req.body.unit, 'Unit', 20)]);
+    res.status(201).json(row);
+  });
+  app.post('/api/warehouses', coordinator, async (req, res) => {
+    const [row] = await db.query('INSERT INTO warehouses (name, district) VALUES ($1,$2) RETURNING *',
+      [text(req.body.name, 'Warehouse name'), text(req.body.district, 'District')]);
+    res.status(201).json(row);
+  });
+  app.post('/api/volunteers', coordinator, async (req, res) => {
+    const username = text(req.body.username, 'Username', 40).toLowerCase();
+    const { password } = req.body;
+    if (typeof password !== 'string' || password.length < 8) fail('Password needs at least 8 characters');
+    const [row] = await db.query(
+      `INSERT INTO users (username, full_name, password_hash, role) VALUES ($1,$2,$3,'volunteer') RETURNING id, full_name AS name`,
+      [username, text(req.body.name, 'Name'), await hashPassword(password)]);
+    res.status(201).json(row);
+  });
+
+  // ---------- households ----------
+  const setNeeds = async (q, id, needs) => {
+    await q('DELETE FROM needs WHERE household_id=$1', [id]);
+    for (const n of needs) await q('INSERT INTO needs VALUES ($1,$2,$3)', [id, n.itemId, n.quantity]);
+  };
+
+  app.get('/api/households', coordinator, async (req, res) => {
+    const households = await db.query('SELECT * FROM households ORDER BY id DESC');
+    const needs = await db.query(`
+      SELECT n.household_id, n.item_id, i.name, i.unit, n.quantity,
+        COALESCE(SUM(di.quantity) FILTER (WHERE d.status='delivered'),0)::int AS delivered,
+        COALESCE(SUM(di.quantity) FILTER (WHERE d.status='assigned'),0)::int AS assigned
+      FROM needs n JOIN items i ON i.id=n.item_id
+      LEFT JOIN deliveries d ON d.household_id=n.household_id AND d.status<>'cancelled'
+      LEFT JOIN delivery_items di ON di.delivery_id=d.id AND di.item_id=n.item_id
+      GROUP BY n.household_id, n.item_id, i.name, i.unit, n.quantity ORDER BY i.name`);
+    res.json(households.map((h) => ({ ...h, needs: needs.filter((n) => n.household_id === h.id) })));
+  });
+
+  app.post('/api/households', coordinator, async (req, res) => {
+    const b = req.body;
+    const name = text(b.headName, 'Household head');
+    const nameKey = name.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, '');
+    const tel = phone(b.phone);
+    const district = text(b.district, 'District').toLowerCase().replace(/^\p{L}/u, (c) => c.toUpperCase());
+    const ward = int(b.ward, 'Ward', 1, 40);
+    const members = int(b.members, 'Members', 1, 100);
+    const needs = lines(b.needs);
+    const row = await db.tx(async (q) => {
+      // Serialise registrations for one ward so two clicks cannot both pass the check.
+      await q('SELECT pg_advisory_xact_lock(hashtext($1))', [`${district}|${ward}`]);
+      if (tel) {
+        const [same] = await q('SELECT id, head_name FROM households WHERE phone=$1', [tel]);
+        if (same) fail(`Phone already registered to household #${same.id} (${same.head_name})`, 409);
+      }
+      const [similar] = await q('SELECT id FROM households WHERE district=$1 AND ward=$2 AND name_key=$3', [district, ward, nameKey]);
+      if (similar && b.confirmNotDuplicate !== true) {
+        throw new HttpError(409, `Possible duplicate of household #${similar.id}: same name in the same ward`, { canConfirm: true });
+      }
+      const [h] = await q(`INSERT INTO households (head_name, name_key, phone, district, ward, members)
+                           VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [name, nameKey, tel, district, ward, members]);
+      await setNeeds(q, h.id, needs);
+      return h;
+    });
+    res.status(201).json(row);
+  });
+
+  // Optimistic locking: the caller sends the version it read.
+  app.put('/api/households/:id/needs', coordinator, async (req, res) => {
+    const id = int(req.params.id, 'Household', 1, 2e9);
+    const version = int(req.body.version, 'Version', 1, 2e9);
+    const needs = lines(req.body.needs, 0);
+    await db.tx(async (q) => {
+      const updated = await q('UPDATE households SET version=version+1 WHERE id=$1 AND version=$2 RETURNING id', [id, version]);
+      if (!updated.length) fail('Someone else changed this household. Reload and try again.', 409);
+      await setNeeds(q, id, needs);
+    });
+    res.json({ ok: true });
+  });
+
+  // ---------- stock ----------
+  app.get('/api/stock', coordinator, async (req, res) => {
+    res.json(await db.query(`SELECT w.name AS warehouse, i.name AS item, i.unit, s.quantity
+      FROM stock s JOIN warehouses w ON w.id=s.warehouse_id JOIN items i ON i.id=s.item_id ORDER BY w.name, i.name`));
+  });
+  app.post('/api/stock/receipts', coordinator, async (req, res) => {
+    const warehouseId = int(req.body.warehouseId, 'Warehouse');
+    const itemId = int(req.body.itemId, 'Item');
+    const quantity = int(req.body.quantity, 'Quantity');
+    await db.tx(async (q) => {
+      await q(`INSERT INTO stock VALUES ($1,$2,$3) ON CONFLICT (warehouse_id, item_id)
+               DO UPDATE SET quantity = stock.quantity + EXCLUDED.quantity`, [warehouseId, itemId, quantity]);
+      await q(`INSERT INTO ledger (kind, warehouse_id, item_id, quantity, user_id) VALUES ('receipt',$1,$2,$3,$4)`,
+        [warehouseId, itemId, quantity, req.user.id]);
+    });
+    res.status(201).json({ ok: true });
+  });
+  app.get('/api/ledger', coordinator, async (req, res) => {
+    res.json(await db.query(`SELECT l.id, l.at, l.kind, l.quantity, l.delivery_id, w.name AS warehouse,
+        i.name AS item, i.unit, u.full_name AS by
+      FROM ledger l JOIN warehouses w ON w.id=l.warehouse_id JOIN items i ON i.id=l.item_id JOIN users u ON u.id=l.user_id
+      ORDER BY l.id DESC LIMIT 200`));
+  });
+
+  // ---------- deliveries ----------
+  app.post('/api/deliveries', coordinator, async (req, res) => {
+    const householdId = int(req.body.householdId, 'Household');
+    const warehouseId = int(req.body.warehouseId, 'Warehouse');
+    const volunteerId = int(req.body.volunteerId, 'Volunteer');
+    const items = lines(req.body.items);
+    const id = await db.tx(async (q) => {
+      // Lock the household so two coordinators cannot both send the same aid.
+      const [h] = await q('SELECT id FROM households WHERE id=$1 FOR UPDATE', [householdId]);
+      if (!h) fail('Household not found', 404);
+      const [v] = await q(`SELECT id FROM users WHERE id=$1 AND role='volunteer'`, [volunteerId]);
+      if (!v) fail('Volunteer not found', 404);
+      const [d] = await q('INSERT INTO deliveries (household_id, warehouse_id, volunteer_id) VALUES ($1,$2,$3) RETURNING id',
+        [householdId, warehouseId, volunteerId]);
+      for (const { itemId, quantity } of items) {
+        const [need] = await q(`SELECT n.quantity - COALESCE((SELECT SUM(di.quantity) FROM delivery_items di
+              JOIN deliveries x ON x.id=di.delivery_id
+              WHERE x.household_id=n.household_id AND di.item_id=n.item_id AND x.status<>'cancelled'),0)::int AS open, i.name
+            FROM needs n JOIN items i ON i.id=n.item_id WHERE n.household_id=$1 AND n.item_id=$2`, [householdId, itemId]);
+        if (!need) fail('The household has not asked for one of these items', 409);
+        if (quantity > need.open) fail(`Duplicate aid blocked: only ${Math.max(need.open, 0)} ${need.name} still needed`, 409);
+        const taken = await q(`UPDATE stock SET quantity=quantity-$3 WHERE warehouse_id=$1 AND item_id=$2 AND quantity>=$3 RETURNING quantity`,
+          [warehouseId, itemId, quantity]);
+        if (!taken.length) fail(`Not enough ${need.name} in this warehouse`, 409);
+        await q('INSERT INTO delivery_items VALUES ($1,$2,$3)', [d.id, itemId, quantity]);
+        await q(`INSERT INTO ledger (kind, warehouse_id, item_id, quantity, delivery_id, user_id) VALUES ('dispatch',$1,$2,$3,$4,$5)`,
+          [warehouseId, itemId, quantity, d.id, req.user.id]);
+      }
+      return d.id;
+    });
+    res.status(201).json({ id });
+  });
+
+  // Coordinators see everything; volunteers see only their own open and finished jobs.
+  app.get('/api/deliveries', async (req, res) => {
+    const mine = req.user.role === 'volunteer';
+    const rows = await db.query(`SELECT d.id, d.status, d.assigned_at, d.closed_at, h.head_name, h.phone, h.district, h.ward,
+        w.name AS warehouse, u.full_name AS volunteer,
+        (SELECT json_agg(json_build_object('name', i.name, 'unit', i.unit, 'quantity', di.quantity) ORDER BY i.name)
+           FROM delivery_items di JOIN items i ON i.id=di.item_id WHERE di.delivery_id=d.id) AS items
+      FROM deliveries d JOIN households h ON h.id=d.household_id JOIN warehouses w ON w.id=d.warehouse_id
+      JOIN users u ON u.id=d.volunteer_id ${mine ? `WHERE d.volunteer_id=$1 AND d.status<>'cancelled'` : ''}
+      ORDER BY d.id DESC`, mine ? [req.user.id] : []);
+    // A volunteer needs the phone number only while the delivery is open.
+    res.json(mine ? rows.map((r) => (r.status === 'assigned' ? r : { ...r, phone: null })) : rows);
+  });
+
+  async function close(req, status, kind) {
+    const id = int(req.params.id, 'Delivery', 1, 2e9);
+    await db.tx(async (q) => {
+      const [d] = await q('SELECT * FROM deliveries WHERE id=$1 FOR UPDATE', [id]);
+      if (!d || (req.user.role === 'volunteer' && d.volunteer_id !== req.user.id)) fail('Delivery not found', 404);
+      if (d.status !== 'assigned') fail(`This delivery is already ${d.status}`, 409);
+      await q('UPDATE deliveries SET status=$2, closed_at=now() WHERE id=$1', [id, status]);
+      const items = await q('SELECT * FROM delivery_items WHERE delivery_id=$1 ORDER BY item_id', [id]);
+      for (const it of items) {
+        if (kind === 'return') await q('UPDATE stock SET quantity=quantity+$3 WHERE warehouse_id=$1 AND item_id=$2',
+          [d.warehouse_id, it.item_id, it.quantity]);
+        await q('INSERT INTO ledger (kind, warehouse_id, item_id, quantity, delivery_id, user_id) VALUES ($1,$2,$3,$4,$5,$6)',
+          [kind, d.warehouse_id, it.item_id, it.quantity, id, req.user.id]);
+      }
+    });
+  }
+  app.post('/api/deliveries/:id/confirm', async (req, res) => { await close(req, 'delivered', 'delivered'); res.json({ ok: true }); });
+  app.post('/api/deliveries/:id/cancel', coordinator, async (req, res) => { await close(req, 'cancelled', 'return'); res.json({ ok: true }); });
+
+  // ---------- dashboard ----------
+  app.get('/api/dashboard', coordinator, async (req, res) => {
+    const unmet = await db.query(`
+      WITH sent AS (
+        SELECT d.household_id, di.item_id,
+          COALESCE(SUM(di.quantity) FILTER (WHERE d.status='delivered'),0) AS delivered,
+          COALESCE(SUM(di.quantity) FILTER (WHERE d.status='assigned'),0) AS assigned
+        FROM deliveries d JOIN delivery_items di ON di.delivery_id=d.id GROUP BY 1,2)
+      SELECT h.district, i.name AS item, i.unit, SUM(n.quantity)::int AS needed,
+        COALESCE(SUM(s.delivered),0)::int AS delivered, COALESCE(SUM(s.assigned),0)::int AS assigned,
+        SUM(GREATEST(n.quantity - COALESCE(s.delivered,0),0))::int AS unmet,
+        COUNT(*) FILTER (WHERE n.quantity > COALESCE(s.delivered,0))::int AS households_waiting
+      FROM needs n JOIN households h ON h.id=n.household_id JOIN items i ON i.id=n.item_id
+      LEFT JOIN sent s ON s.household_id=n.household_id AND s.item_id=n.item_id
+      WHERE n.quantity>0 GROUP BY h.district, i.name, i.unit ORDER BY unmet DESC, h.district, i.name`);
+    const [totals] = await db.query(`SELECT (SELECT COUNT(*) FROM households)::int AS households,
+      (SELECT COUNT(*) FROM deliveries WHERE status='assigned')::int AS open,
+      (SELECT COUNT(*) FROM deliveries WHERE status='delivered')::int AS delivered`);
+    res.json({ totals, unmet });
+  });
+
+  app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+  app.use((err, req, res, next) => {
+    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, ...err.extra });
+    if (err.code === '23505') return res.status(409).json({ error: 'That name is already in use' });
+    if (err.code === '23503') return res.status(400).json({ error: 'Unknown item or warehouse' });
+    if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
+    console.error(err);
+    res.status(500).json({ error: 'Something went wrong' });
+  });
+  return app;
 }
-document.getElementById('logout').onclick = run(async () => { await api('/logout', {}); user = null; tab = 'Dashboard'; render(); });
-api('/me').then((u) => (user = u)).catch(() => {}).finally(render);
+module.exports = { createApp };
